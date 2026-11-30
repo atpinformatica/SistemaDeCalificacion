@@ -12,7 +12,6 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
     <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
-<base target="_blank">
 </head>
 <body>
 
@@ -54,6 +53,7 @@
             </div>
             <div class="header-session">
                 <span id="session-user-display"><i class="fas fa-user"></i> <span id="session-email"></span> (<span id="session-rol"></span>)</span>
+                <button id="btn-mi-password" onclick="abrirMiPassword()"><i class="fas fa-key"></i> Mi contraseña</button>
                 <button id="btn-logout" onclick="cerrarSesion()"><i class="fas fa-sign-out-alt"></i> Cerrar Sesion</button>
             </div>
         </header>
@@ -180,6 +180,18 @@
                 <h3><i class="fas fa-users"></i> Gestion de Usuarios</h3>
                 <button class="btn-add-user" onclick="mostrarModalAgregar()">
                     <i class="fas fa-user-plus"></i> Agregar Usuario
+                </button>
+            </div>
+
+            <!-- MODO DE EDICION DEL ADMINISTRADOR PRINCIPAL -->
+            <div id="modo-edicion-admin" class="modo-edicion-admin" style="display:none;">
+                <div>
+                    <strong><i class="fas fa-user-shield"></i> Modo de edición del administrador principal</strong>
+                    <div class="modo-edicion-detalle">/admin32/@cpem32.edu.ar &middot; <span id="txt-modo-edicion-admin">MODO SOLO LECTURA</span></div>
+                    <p>El administrador principal inicia en solo lectura. Active el modo edición cuando necesite modificar calificaciones y desactívelo cuando termine. El cambio se guarda en el sistema y afecta al panel de calificaciones.</p>
+                </div>
+                <button id="btn-toggle-edicion-admin" class="btn-toggle-edicion" onclick="toggleEdicionAdminUI()">
+                    <i class="fas fa-lock"></i> Activar edición
                 </button>
             </div>
 
@@ -550,7 +562,7 @@
                 <p id="cambiar-pass-usuario" style="font-weight:bold; margin-bottom:10px;"></p>
                 <div class="form-group">
                     <label>Nueva contrasena</label>
-                    <input type="password" id="nueva-password-input" placeholder="Minimo 4 caracteres">
+                    <input type="password" id="nueva-password-input" placeholder="Mínimo 6 caracteres">
                 </div>
                 <div class="form-group">
                     <label>Confirmar contrasena</label>
