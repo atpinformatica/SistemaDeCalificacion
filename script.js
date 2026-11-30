@@ -37,6 +37,7 @@ let tabActual = 'espacios';
 let memoriaGlobal = {};
 let datosSheetsCargados = false;
 let sesionActual = null;
+let adminEdicionActiva = false;
 let mainTabActual = 'calificaciones';
 let editandoCorreo = '';
 let editandoRol = '';
@@ -44,10 +45,18 @@ let alumnosDesdeSheets = [];
 let listaPreceptoresGlobal = [];
 let recursantesAgrupados = {};
 let frasesConfig = {};
+let frasesPorPeriodo = {};
+let versionFrases = '';
 let fechasLimite = {};
 let llavesGuardadas = new Set();
 let _callbackDescargarComprobante = null;
 const URL_WEB_APP = 'https://script.google.com/macros/s/AKfycbye7Jwy2mi2kkomUKzV-5FrPg19-zCSl7n2aM3xT5h55zxnx0pAqlvwjtRcGyyowJ-cLA/exec';
+const ADMIN_PRINCIPAL_EMAIL = '/admin32/@cpem32.edu.ar';
+const CLAVE_EDICION_ADMIN = 'admin_edicion_calificaciones';
+
+function esAdminPrincipalSesion_() {
+    return !!sesionActual && String(sesionActual.correo || '').trim().toLowerCase() === ADMIN_PRINCIPAL_EMAIL.toLowerCase();
+}
 
 async function fetchConReintento(url, options, maxIntentos = 3) {
   for (let i = 0; i < maxIntentos; i++) {
@@ -60,6 +69,63 @@ async function fetchConReintento(url, options, maxIntentos = 3) {
     }
   }
 }
+
+// ============================================================
+// INTERCEPTOR CENTRAL DE API
+// Agrega el token de sesión a todas las llamadas a Apps Script y detecta
+// sesiones vencidas, sin tener que modificar cada fetch del archivo.
+// ============================================================
+const _fetchOriginal = window.fetch.bind(window);
+let _sesionExpiradaManejada = false;
+
+function manejarSesionExpirada() {
+    if (_sesionExpiradaManejada) return;
+    _sesionExpiradaManejada = true;
+    try { localStorage.removeItem('sia_sesion'); } catch (e) {}
+    alert('Su sesión expiró. Vuelva a iniciar sesión.');
+    location.reload();
+}
+
+window.fetch = async function(recurso, opciones) {
+    let url = typeof recurso === 'string' ? recurso : (recurso && recurso.url) || '';
+    const esApi = url.indexOf(URL_WEB_APP) === 0;
+    const opts = opciones ? Object.assign({}, opciones) : {};
+
+    if (esApi && sesionActual && sesionActual.token) {
+        const metodo = String(opts.method || 'GET').toUpperCase();
+        let tokenAgregado = false;
+
+        if (metodo === 'POST' && typeof opts.body === 'string') {
+            try {
+                const payload = JSON.parse(opts.body);
+                if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+                    payload.token = sesionActual.token;
+                    opts.body = JSON.stringify(payload);
+                    tokenAgregado = true;
+                }
+            } catch (e) { /* body no JSON: ej. PNG en base64 */ }
+        }
+
+        if (!tokenAgregado) {
+            const u = new URL(url);
+            u.searchParams.set('token', sesionActual.token);
+            url = u.toString();
+            recurso = url;
+        }
+    }
+
+    const respuesta = await _fetchOriginal(recurso, opts);
+
+    if (esApi) {
+        try {
+            const data = await respuesta.clone().json();
+            if (data && data.code === 'AUTH' && sesionActual) {
+                manejarSesionExpirada();
+            }
+        } catch (e) { /* respuesta no JSON */ }
+    }
+    return respuesta;
+};
 
 const nombresRoles = {
   admin: 'Administrador',
@@ -98,6 +164,27 @@ function normalizarCurso(str) {
 }
 
 /**
+ * Escapa texto para insertarlo de forma segura dentro de HTML.
+ * Se usa en TODAS las tablas/plantillas que muestran datos de Sheets.
+ */
+function escHtml(valor) {
+    return String(valor == null ? '' : valor)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+/**
+ * Devuelve un literal JavaScript seguro para usar como argumento dentro de
+ * un atributo onclick="...":  jsArg("O'Brien") -> &quot;O'Brien&quot;
+ */
+function jsArg(valor) {
+    return escHtml(JSON.stringify(String(valor == null ? '' : valor)));
+}
+
+/**
  * Devuelve true si el curso pertenece al turno seleccionado.
  * Si el curso no está registrado en ningún turno, no bloquea (para no romper
  * casos donde todavía no se cargaron alumnos).
@@ -119,6 +206,17 @@ function cursoPerteneceAlTurno(curso, turno) {
         .some(c => normalizarCurso(c) === normalizarCurso(curso));
 }
 
+// Unifica los formatos de periodo que pueden estar guardados en Sheets.
+function canonicoPeriodo_(valor) {
+    const s = String(valor == null ? '' : valor).toUpperCase()
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    const numero = (s.match(/^([12])/) || [''])[1];
+    if (s.includes('BIMESTRE')) return numero ? numero + '_Bimestre' : s;
+    if (s.includes('CUATRIMESTRE')) return numero || s;
+    return s;
+}
+
 /**
  * Carga todos los datos guardados desde Google Sheets al iniciar la app.
  * Usa el nombre normalizado como clave de búsqueda para evitar fallos
@@ -131,19 +229,20 @@ async function cargarDesdeSheetsAlIniciar() {
     </td></tr>`;
 
     try {
-        const resp = await fetch(URL_WEB_APP, { method: 'GET', mode: 'cors' });
-        const filas = await resp.json();
+        const resp = await fetch(URL_WEB_APP + '?action=obtenerNotas', { method: 'GET', mode: 'cors' });
+        const data = await resp.json();
 
-        if (filas.error) throw new Error(filas.error);
+        if (!data || data.success === false) {
+            throw new Error((data && data.error) || 'No se pudieron cargar las notas');
+        }
+        const filas = Array.isArray(data) ? data : (data.notas || []);
 
         let cargados = 0;
         let noEncontrados = [];
 
         filas.forEach(item => {
-            // Normalizar periodo: Sheets guarda "1er Cuatrimestre", la app usa "1"
-            let periodoInterno = item.periodo;
-            if (item.periodo === "1er Cuatrimestre") periodoInterno = "1";
-            if (item.periodo === "2do Cuatrimestre")  periodoInterno = "2";
+            // Sheets convive con "1", "1er Cuatrimestre", "1er_Cuatrimestre", etc.
+            const periodoInterno = canonicoPeriodo_(item.periodo);
 
             const llave = `${item.turno}-${item.curso}-${item.materia}-${periodoInterno}`;
 
@@ -180,13 +279,13 @@ async function cargarDesdeSheetsAlIniciar() {
         });
 
         datosSheetsCargados = true;
-        console.log(`✅ ${cargados} registros cargados desde Sheets.`);
+        console.log(`? ${cargados} registros cargados desde Sheets.`);
         if (noEncontrados.length > 0) {
-            console.warn("⚠️ Nombres en Sheets que no coinciden con la base local:", noEncontrados);
+            console.warn("?? Nombres en Sheets que no coinciden con la base local:", noEncontrados);
         }
 
     } catch (err) {
-        console.warn("⚠️ No se pudo cargar desde Sheets, se usará memoria vacía.", err);
+        console.warn("?? No se pudo cargar desde Sheets, se usará memoria vacía.", err);
         datosSheetsCargados = true;
     }
 
@@ -242,13 +341,17 @@ async function verificarAcceso() {
 
         if (resultado.success) {
             guardarSesion({
+                token: resultado.token,
                 correo: resultado.correo,
                 rol: resultado.rol,
                 turno: resultado.turno,
                 materias_permitidas: resultado.materias_permitidas || [],
                 cursos_permitidos: resultado.cursos_permitidos || []
             });
-            iniciarApp();
+            await iniciarApp();
+            if (resultado.debe_cambiar_password) {
+                mostrarToast('Está usando la contraseña inicial. Cámbiela con el botón "Mi contraseña".', 'error');
+            }
         } else {
             let msg = resultado.error || 'Credenciales incorrectas';
             if (resultado.error === 'Usuario inactivo') {
@@ -290,8 +393,40 @@ async function precargarAlumnosDesdeSheets() {
     }
 }
 
+// Lee del servidor si el admin principal habilitó la edición de calificaciones.
+// El estado real SIEMPRE se consulta a Sheets; el navegador solo refleja la UI.
+async function cargarEstadoEdicionAdmin() {
+    adminEdicionActiva = false;
+    if (!esAdminPrincipalSesion_()) return;
+    try {
+        const url = `${URL_WEB_APP}?action=obtenerConfig&clave=${encodeURIComponent(CLAVE_EDICION_ADMIN)}`;
+        const resp = await fetch(url, { method: 'GET', mode: 'cors' });
+        const res = await resp.json();
+        adminEdicionActiva = !!(res.success && (res.valor === 'si' || res.valor === true));
+    } catch (e) {
+        adminEdicionActiva = false;
+    }
+}
+
+function actualizarControlEdicionAdmin() {
+    const cont = document.getElementById('modo-edicion-admin');
+    if (!cont) return;
+    cont.style.display = esAdminPrincipalSesion_() ? 'flex' : 'none';
+    const txt = document.getElementById('txt-modo-edicion-admin');
+    const btn = document.getElementById('btn-toggle-edicion-admin');
+    if (txt) txt.textContent = adminEdicionActiva ? 'MODO EDICIÓN ACTIVO' : 'MODO SOLO LECTURA';
+    if (btn) {
+        btn.innerHTML = adminEdicionActiva
+            ? '<i class="fas fa-lock-open"></i> Desactivar edición'
+            : '<i class="fas fa-lock"></i> Activar edición';
+        btn.className = 'btn-toggle-edicion' + (adminEdicionActiva ? ' activo' : '');
+    }
+}
+
 async function iniciarApp() {
     if (!sesionActual) return;
+    // Sesiones creadas antes de la actualización de seguridad no tienen token.
+    if (!sesionActual.token) { cerrarSesion(); return; }
 
     document.getElementById('login-overlay').style.display = 'none';
     document.getElementById('loading-overlay').style.display = 'flex';
@@ -304,7 +439,8 @@ async function iniciarApp() {
         cargarRecursantes(),
         cargarFrasesConfig(),
         cargarFechasLimiteGlobal(),
-        cargarDesdeSheetsAlIniciar()
+        cargarDesdeSheetsAlIniciar(),
+        cargarEstadoEdicionAdmin()
     ]);
 
     document.getElementById('session-email').textContent = sesionActual.correo;
@@ -336,11 +472,12 @@ function configurarUIporRol() {
     const esCualquierPreceptor = esJefePreceptor || esPreceptor;
 
     if (esAdmin) {
+        const adminPuedeEditar = esAdminPrincipalSesion_() && adminEdicionActiva;
         tabEspacios.style.display = 'inline-flex';
         tabGestion.style.display = 'inline-flex';
         tabAlumnos.style.display = 'inline-flex';
-        accionesGuardar.style.display = 'none';
-        avisoReadonly.style.display = 'block';
+        accionesGuardar.style.display = adminPuedeEditar ? 'flex' : 'none';
+        avisoReadonly.style.display = adminPuedeEditar ? 'none' : 'block';
         if (dangerZone) dangerZone.style.display = 'block';
     } else if (esJefePreceptor) {
         tabEspacios.style.display = 'none';
@@ -364,6 +501,7 @@ function configurarUIporRol() {
         avisoReadonly.style.display = 'none';
         if (dangerZone) dangerZone.style.display = 'none';
     }
+    actualizarControlEdicionAdmin();
 }
 
 function switchMainTab(tab) {
@@ -411,7 +549,7 @@ function actualizarSelectorTurnos() {
 
     selTurno.innerHTML = '<option value="">Seleccione Turno</option>';
     turnosDisponibles.forEach(function(t) {
-        selTurno.innerHTML += '<option value="' + t + '">' + t + '</option>';
+        selTurno.innerHTML += '<option value="' + escHtml(t) + '">' + escHtml(t) + '</option>';
     });
 
     if (sesionActual && sesionActual.turno && (sesionActual.rol === 'preceptor' || sesionActual.rol === 'docente')) {
@@ -454,43 +592,83 @@ async function cargarFrasesConfig() {
         const url = URL_WEB_APP + '?action=obtenerFrasesConfig';
         const resp = await fetch(url, { method: 'GET', mode: 'cors' });
         const res = await resp.json();
-        if (res.success && res.frases) {
-            frasesConfig = res.frases;
+        if (res.success) {
+            frasesConfig = res.frases || {};
+            frasesPorPeriodo = res.frasesPorPeriodo || {};
+            versionFrases = res.version || '';
         }
     } catch(e) {
         console.warn('Error cargando frases config:', e);
     }
 }
 
-function obtenerFrasesDropdown(curso, materia, pos) {
-    if (!curso && !materia) return null;
+function normalizarClaseFrase_(valor) {
+    return String(valor == null ? '' : valor)
+        .toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+}
+
+function buscarFrasesEn_(origen, curso, materia, pos) {
+    if (!origen || !curso) return null;
     var anioNum = String(parseInt(String(curso).charAt(0)));
-    // Try full curso name first
-    if (frasesConfig[curso]) {
-        var materiaNorm = materia.toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-        var keys = Object.keys(frasesConfig[curso]);
-        var matchKey = keys.find(function(k) {
-            return k.toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "") === materiaNorm;
-        });
-        if (matchKey) {
-            var arr = frasesConfig[curso][matchKey]?.[pos];
-            if (arr && arr.length) return arr;
-        }
-    }
-    // Fallback to year number
-    if (frasesConfig[anioNum]) {
-        materiaNorm = materia.toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-        keys = Object.keys(frasesConfig[anioNum]);
-        matchKey = keys.find(function(k) {
-            return k.toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "") === materiaNorm;
-        });
-        if (matchKey) {
-            arr = frasesConfig[anioNum][matchKey]?.[pos];
-            if (arr && arr.length) return arr;
-        }
+    var candidatos = [curso, anioNum, 'TODOS'];
+    var materiaNorm = normalizarClaseFrase_(materia);
+    for (var c = 0; c < candidatos.length; c++) {
+        var clave = candidatos[c];
+        if (!clave || !origen[clave]) continue;
+        var keys = Object.keys(origen[clave]);
+        var matchKey = keys.find(function(k) { return normalizarClaseFrase_(k) === materiaNorm; });
+        if (!matchKey) continue;
+        var arr = origen[clave][matchKey] && origen[clave][matchKey][pos];
+        if (arr && arr.length) return arr;
     }
     return null;
 }
+
+function obtenerFrasesDropdown(curso, materia, pos, periodo) {
+    if (!curso && !materia) return null;
+    if (periodo && frasesPorPeriodo[periodo]) {
+        var encontradas = buscarFrasesEn_(frasesPorPeriodo[periodo], curso, materia, pos);
+        if (encontradas) return encontradas;
+    }
+    return buscarFrasesEn_(frasesConfig, curso, materia, pos);
+}
+
+// Refresca las frases sin recargar la página. Solo redibuja los selects de frases
+// y conserva lo que el docente ya había elegido.
+async function refrescarFrasesEnVivo() {
+    if (!sesionActual) return;
+    try {
+        const resp = await fetch(URL_WEB_APP + '?action=obtenerFrasesConfig', { method: 'GET', mode: 'cors' });
+        const res = await resp.json();
+        if (!res.success || res.version === versionFrases) return;
+
+        frasesConfig = res.frases || {};
+        frasesPorPeriodo = res.frasesPorPeriodo || {};
+        versionFrases = res.version || '';
+
+        document.querySelectorAll('select[data-frase-pos]').forEach(sel => {
+            const opts = obtenerFrasesDropdown(
+                sel.dataset.fraseCurso, sel.dataset.fraseMateria,
+                parseInt(sel.dataset.frasePos, 10), sel.dataset.frasePeriodo
+            );
+            if (!opts) return;
+            const anterior = sel.value;
+            const placeholder = sel.querySelector('option[value=""]');
+            sel.innerHTML = '';
+            if (placeholder) sel.appendChild(placeholder);
+            opts.forEach(f => {
+                const option = document.createElement('option');
+                option.value = f;
+                option.textContent = '* ' + f;
+                sel.appendChild(option);
+            });
+            if (opts.includes(anterior)) sel.value = anterior;
+        });
+    } catch(e) {
+        console.warn('Error refrescando frases:', e);
+    }
+}
+setInterval(refrescarFrasesEnVivo, 5000);
 
 function actualizarMaterias() {
     // 1. Obtenemos los elementos del HTML
@@ -672,7 +850,7 @@ function actualizarSelectorCursos() {
     
     if (turnoSeleccionado && baseDeDatosAlumnos[turnoSeleccionado]) {
         Object.keys(baseDeDatosAlumnos[turnoSeleccionado]).sort().forEach(curso => {
-            selectorCursos.innerHTML += '<option value="' + curso + '">' + curso + '</option>';
+            selectorCursos.innerHTML += '<option value="' + escHtml(curso) + '">' + escHtml(curso) + '</option>';
         });
     }
     actualizarMaterias();
@@ -826,21 +1004,21 @@ async function cargarAlumnos() {
         const tr = document.createElement('tr');
         tr.setAttribute('data-dni', alumno.dni);
         const persistido = datosM[alumno.dni] || {};
-        let html = `<td>${index + 1}</td><td style="text-align:left;">${alumno.nombre}</td>`;
+        let html = `<td>${index + 1}</td><td style="text-align:left;">${escHtml(alumno.nombre)}</td>`;
 
         if (tabActual === 'espacios') {
             // --- PESTAÑA ESPACIOS CURRICULARES ---
             if (mostrarCualitativas && !(añoCurso === 5 && !periodo.includes("Bimestre"))) {
                 criteriosCualitativos.forEach(crit => {
                     const valC = persistido[crit] || "-";
-                    html += `<td><select class="nota-input select-nota-cualitativa" data-criterio="${crit}" style="font-size:0.85rem;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', '${crit}', this.value)">
+                    html += `<td><select class="nota-input select-nota-cualitativa" data-criterio="${crit}" style="font-size:0.85rem;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, '${crit}', this.value)">
                                 ${opcionesCualitativas.map(o => `<option value="${o}" ${valC===o?'selected':''}>${o}</option>`).join('')}
                              </select></td>`;
                 });
             }
             const n = persistido.nota || "";
             const esCuatrimestre = (periodo === "1" || periodo === "2");
-            html += `<td><select class="nota-input select-nota" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', 'nota', this.value)">
+            html += `<td><select class="nota-input select-nota" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, 'nota', this.value)">
                         <option value="">-</option>`;
             if (esCuatrimestre) {
                 for (let i = 4; i <= 10; i++) {
@@ -862,35 +1040,35 @@ async function cargarAlumnos() {
                 html += `<td><div style="display:flex; flex-direction:column; gap:3px;">`;
                 for(let p=1; p<=2; p++) {
                     const valP = persistido[`sel_${p}`] || "";
-                    const opts = obtenerFrasesDropdown(curso, materia, p) || frases;
-                    html += `<select class="nota-input select-obs-multiple" data-pos="${p}" style="font-size:0.85rem;min-width:240px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', 'sel_${p}', this.value)">
+                    const opts = obtenerFrasesDropdown(curso, materia, p, periodo) || frases;
+                    html += `<select class="nota-input select-obs-multiple" data-pos="${p}" data-frase-curso="${escHtml(curso)}" data-frase-materia="${escHtml(materia)}" data-frase-periodo="${escHtml(periodo)}" data-frase-pos="${p}" style="font-size:0.85rem;min-width:240px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, 'sel_${p}', this.value)">
                                 <option value="">Frase ${p}...</option>
-                                ${opts.map(f => `<option value="${f}" ${valP===f?'selected':''}>* ${f}</option>`).join('')}
+                                ${opts.map(f => `<option value="${escHtml(f)}" ${valP===f?'selected':''}>* ${escHtml(f)}</option>`).join('')}
                              </select>`;
                 }
-                html += `<textarea class="nota-input text-obs" placeholder="Nota personal..." style="height:40px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', 'observacion', this.value)">${persistido.observacion || ""}</textarea>
+                html += `<textarea class="nota-input text-obs" placeholder="Nota personal..." style="height:40px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, 'observacion', this.value)">${escHtml(persistido.observacion || "")}</textarea>
                          </div></td>`;
             } else if (añoCurso >= 5 || periodo.includes("Bimestre")) {
                 const valP = persistido[`sel_1`] || "";
-                const frasesAC = obtenerFrasesDropdown(curso, materia, 1) || frases;
+                const frasesAC = obtenerFrasesDropdown(curso, materia, 1, periodo) || frases;
                 html += `<td><div style="display:flex; flex-direction:column; gap:3px;">
-                            <select class="nota-input select-obs-multiple" data-pos="1" style="font-size:0.85rem;min-width:260px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', 'sel_1', this.value)">
+                            <select class="nota-input select-obs-multiple" data-pos="1" data-frase-curso="${escHtml(curso)}" data-frase-materia="${escHtml(materia)}" data-frase-periodo="${escHtml(periodo)}" data-frase-pos="1" style="font-size:0.85rem;min-width:260px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, 'sel_1', this.value)">
                                 <option value="">Seleccione una frase...</option>
-                                ${frasesAC.map(f => `<option value="${f}" ${valP===f?'selected':''}>* ${f}</option>`).join('')}
+                                ${frasesAC.map(f => `<option value="${escHtml(f)}" ${valP===f?'selected':''}>* ${escHtml(f)}</option>`).join('')}
                             </select>
-                            <textarea class="nota-input text-obs" placeholder="Nota personal..." style="height:40px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', 'observacion', this.value)">${persistido.observacion || ""}</textarea>
+                            <textarea class="nota-input text-obs" placeholder="Nota personal..." style="height:40px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, 'observacion', this.value)">${escHtml(persistido.observacion || "")}</textarea>
                          </div></td>`;
             } else {
                 html += `<td><div style="display:flex; flex-direction:column; gap:3px;">`;
                 for(let p=1; p<=3; p++) {
                     const valP = persistido[`sel_${p}`] || "";
-                    const opts = obtenerFrasesDropdown(curso, materia, p) || frases;
-                    html += `<select class="nota-input select-obs-multiple" data-pos="${p}" style="font-size:0.85rem;min-width:240px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', 'sel_${p}', this.value)">
+                    const opts = obtenerFrasesDropdown(curso, materia, p, periodo) || frases;
+                    html += `<select class="nota-input select-obs-multiple" data-pos="${p}" data-frase-curso="${escHtml(curso)}" data-frase-materia="${escHtml(materia)}" data-frase-periodo="${escHtml(periodo)}" data-frase-pos="${p}" style="font-size:0.85rem;min-width:240px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, 'sel_${p}', this.value)">
                                 <option value="">Frase ${p}...</option>
-                                ${opts.map(f => `<option value="${f}" ${valP===f?'selected':''}>* ${f}</option>`).join('')}
+                                ${opts.map(f => `<option value="${escHtml(f)}" ${valP===f?'selected':''}>* ${escHtml(f)}</option>`).join('')}
                              </select>`;
                 }
-                html += `<textarea class="nota-input text-obs" placeholder="Nota personal..." style="height:40px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', 'observacion', this.value)">${persistido.observacion || ""}</textarea>
+                html += `<textarea class="nota-input text-obs" placeholder="Nota personal..." style="height:40px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, 'observacion', this.value)">${escHtml(persistido.observacion || "")}</textarea>
                          </div></td>`;
             }
             
@@ -901,32 +1079,32 @@ async function cargarAlumnos() {
                 html += `<td><div style="display:flex; flex-direction:column; gap:3px;">`;
                 for(let p=1; p<=3; p++) {
                     const valP = persistido[`sel_${p}`] || "";
-                    const opts = obtenerFrasesDropdown(curso, materia, p) || frases;
-                    html += `<select class="nota-input select-obs-multiple" data-pos="${p}" style="font-size:0.85rem;min-width:240px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', 'sel_${p}', this.value)">
+                    const opts = obtenerFrasesDropdown(curso, materia, p, periodo) || frases;
+                    html += `<select class="nota-input select-obs-multiple" data-pos="${p}" data-frase-curso="${escHtml(curso)}" data-frase-materia="${escHtml(materia)}" data-frase-periodo="${escHtml(periodo)}" data-frase-pos="${p}" style="font-size:0.85rem;min-width:240px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, 'sel_${p}', this.value)">
                                 <option value="">Frase ${p}...</option>
-                                ${opts.map(f => `<option value="${f}" ${valP===f?'selected':''}>* ${f}</option>`).join('')}
+                                ${opts.map(f => `<option value="${escHtml(f)}" ${valP===f?'selected':''}>* ${escHtml(f)}</option>`).join('')}
                              </select>`;
                 }
-                html += `<textarea class="nota-input text-obs" placeholder="Nota personal..." style="height:45px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', 'observacion', this.value)">${persistido.observacion || ""}</textarea>
+                html += `<textarea class="nota-input text-obs" placeholder="Nota personal..." style="height:45px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, 'observacion', this.value)">${escHtml(persistido.observacion || "")}</textarea>
                          </div></td>`;
             } else if (añoCurso === 5 && !periodo.includes("Bimestre")) {
                 // Formato 5to año: 2 frases + nota personal (igual que 4to pero con 2)
                 html += `<td><div style="display:flex; flex-direction:column; gap:3px;">`;
                 for(let p=1; p<=2; p++) {
                     const valP = persistido[`sel_${p}`] || "";
-                    const opts = obtenerFrasesDropdown(curso, materia, p) || frases;
-                    html += `<select class="nota-input select-obs-multiple" data-pos="${p}" style="font-size:0.85rem;min-width:240px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', 'sel_${p}', this.value)">
+                    const opts = obtenerFrasesDropdown(curso, materia, p, periodo) || frases;
+                    html += `<select class="nota-input select-obs-multiple" data-pos="${p}" data-frase-curso="${escHtml(curso)}" data-frase-materia="${escHtml(materia)}" data-frase-periodo="${escHtml(periodo)}" data-frase-pos="${p}" style="font-size:0.85rem;min-width:240px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, 'sel_${p}', this.value)">
                                 <option value="">Frase ${p}...</option>
-                                ${opts.map(f => `<option value="${f}" ${valP===f?'selected':''}>* ${f}</option>`).join('')}
+                                ${opts.map(f => `<option value="${escHtml(f)}" ${valP===f?'selected':''}>* ${escHtml(f)}</option>`).join('')}
                              </select>`;
                 }
-                html += `<textarea class="nota-input text-obs" placeholder="Nota personal..." style="height:45px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', 'observacion', this.value)">${persistido.observacion || ""}</textarea>
+                html += `<textarea class="nota-input text-obs" placeholder="Nota personal..." style="height:45px;" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, 'observacion', this.value)">${escHtml(persistido.observacion || "")}</textarea>
                          </div></td>`;
             } else {
                 // Formato de CRITERIOS (Bimestres)
                 criteriosCualitativos.forEach(crit => {
                     const valC = persistido[crit] || "-";
-                    html += `<td><select class="nota-input select-nota-cualitativa" data-criterio="${crit}" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria('${llaveID}', '${alumno.dni}', '${crit}', this.value)">
+                    html += `<td><select class="nota-input select-nota-cualitativa" data-criterio="${crit}" ${disabledAttr} ${bgStyle} onchange="actualizarMemoria(${jsArg(llaveID)}, ${jsArg(alumno.dni)}, '${crit}', this.value)">
                                 ${opcionesCualitativas.map(o => `<option value="${o}" ${valC===o?'selected':''}>${o}</option>`).join('')}
                              </select></td>`;
                 });
@@ -975,10 +1153,6 @@ document.addEventListener('DOMContentLoaded', () => {
             location.reload();
         }
     };
-
-    if (!sesionActual) {
-        cargarDesdeSheetsAlIniciar();
-    }
 });
 
 // 5. GUARDAR DATOS (VERSIÓN CORREGIDA 2026)
@@ -1182,13 +1356,17 @@ async function guardarEnGoogleSheets() {
 
 function verificarPermisoEdicion(materia, curso) {
     if (!sesionActual) return false;
-    // asesoria@cpem32.edu.ar solo lectura en calificaciones
+    // asesoria@cpem32.edu.ar siempre en solo lectura.
     if (sesionActual.correo === 'asesoria@cpem32.edu.ar') return false;
-    if (sesionActual.rol === 'admin') return true;
     const rol = sesionActual.rol;
+    // El admin principal solo edita cuando activó el modo desde Gestión Usuarios.
+    if (esAdminPrincipalSesion_() && adminEdicionActiva) return true;
+    // El resto de los administradores permanece en solo lectura.
+    if (rol === 'admin') return false;
     if (rol === 'jefe_preceptor' || rol === 'sub_jefe_preceptor' || rol === 'preceptor') {
         return false;
     }
+    if (rol !== 'docente') return false;
     if (!sesionActual.materias_permitidas || sesionActual.materias_permitidas.length === 0) {
         return true;
     }
@@ -1201,15 +1379,17 @@ function verificarPermisoEdicion(materia, curso) {
     const anio = curso ? parseInt(curso) : 0;
     if (anio >= 1 && anio <= 3) {
         const materiaNorm = materia.toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+        const normalizarArea = (s) => String(s || '').toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
         for (const perm of sesionActual.materias_permitidas) {
             if (curso && !perm.startsWith(curso + ': ')) continue;
-            const permSubject = perm.substring((curso + ': ').length).trim().toUpperCase();
-            // Normalizar por si el área en areasPorMateria está sin acentos
-            const permArea = areasPorMateria[permSubject];
-            if (permArea) {
-                const permAreaNorm = permArea.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-                if (permAreaNorm === materiaNorm) return true;
+            const permSubject = perm.substring((curso + ': ').length).trim();
+            let permArea = areasPorMateria[permSubject];
+            if (!permArea) {
+                const objetivo = normalizarArea(permSubject);
+                const clave = Object.keys(areasPorMateria).find(k => normalizarArea(k) === objetivo);
+                if (clave) permArea = areasPorMateria[clave];
             }
+            if (permArea && normalizarArea(permArea) === materiaNorm) return true;
         }
     }
     
@@ -1230,7 +1410,7 @@ function mostrarToast(mensaje, tipo) {
     }
     const toast = document.createElement('div');
     toast.className = 'toast-notification toast-' + (tipo || 'info');
-    toast.innerHTML = mensaje;
+    toast.textContent = mensaje;
     toast.style.cssText = 'padding:12px 24px;border-radius:6px;margin-bottom:8px;font-size:0.9rem;animation:fadeInToast 0.3s ease;box-shadow:0 2px 8px rgba(0,0,0,0.15);' +
         (tipo === 'success' ? 'background:#d4edda;color:#155724;border:1px solid #c3e6cb;' :
          tipo === 'error' ? 'background:#f8d7da;color:#721c24;border:1px solid #f5c6cb;' :
@@ -1247,7 +1427,7 @@ async function cargarListaUsuarios() {
         const resp = await fetch(url, { method: 'GET', mode: 'cors' });
         const resultado = await resp.json();
         if (!resultado.success) {
-            tbody.innerHTML = `<tr><td colspan="5" style="padding:20px;text-align:center;color:red;">${resultado.error}</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="5" style="padding:20px;text-align:center;color:red;">${escHtml(resultado.error)}</td></tr>`;
             return;
         }
         renderizarTablaUsuarios(resultado.usuarios, resultado.sistema_activo);
@@ -1294,10 +1474,10 @@ function renderizarTablaUsuarios(usuarios, sistemaActivo) {
         const esAdminPrincipal = u.esAdminPrincipal;
         const nombreRolDisplay = nombresRoles[u.rol] || u.rol;
         const materiasTexto = (u.materias_permitidas && u.materias_permitidas.length > 0)
-            ? u.materias_permitidas.join(', ')
+            ? escHtml(u.materias_permitidas.join(', '))
             : '<em>Todas (sin restriccion)</em>';
         const cursosTexto = (u.rol === 'preceptor' && u.cursos_permitidos && u.cursos_permitidos.length > 0)
-            ? u.cursos_permitidos.join(', ')
+            ? escHtml(u.cursos_permitidos.join(', '))
             : (u.rol === 'preceptor' ? '<em>Ninguno</em>' : '<em>Incluido en materias</em>');
         const estaActivo = u.activo === 'si' || u.activo === true;
         const badgeActivo = estaActivo
@@ -1308,31 +1488,36 @@ function renderizarTablaUsuarios(usuarios, sistemaActivo) {
         const toggleChecked = estaActivo ? 'checked' : '';
         const toggleHtml = esAdminToggle ? `
             <label class="switch-toggle">
-                <input type="checkbox" ${toggleChecked} ${toggleDisabled} onchange="toggleUsuarioActivo('${u.correo}', this.checked)">
+                <input type="checkbox" ${toggleChecked} ${toggleDisabled} onchange="toggleUsuarioActivo(${jsArg(u.correo)}, this.checked)">
                 <span class="switch-toggle-slider"></span>
             </label>` : '';
         let acciones = '';
         const esAdminGestionTabla = sesionActual.rol === 'admin';
         const esJefePreceptorTabla = sesionActual.rol === 'jefe_preceptor' || sesionActual.rol === 'sub_jefe_preceptor';
+        if (esAdminPrincipal && esAdminPrincipalSesion_()) {
+            acciones += `<button class="btn-action ${adminEdicionActiva ? 'btn-edicion-activa' : 'btn-edicion-inactiva'}" onclick="toggleEdicionAdminUI()" title="Activar o desactivar la edición de calificaciones del administrador principal">
+                <i class="fas fa-${adminEdicionActiva ? 'lock-open' : 'lock'}"></i> ${adminEdicionActiva ? 'Desactivar edición' : 'Activar edición'}
+            </button>`;
+        }
         if (esAdminGestionTabla) {
             if (u.rol === 'docente' || u.rol === 'preceptor' || u.rol === 'jefe_preceptor' || u.rol === 'sub_jefe_preceptor' || (u.rol === 'admin' && !esAdminPrincipal)) {
-                acciones += `<button class="btn-action btn-edit-mat" onclick="abrirModalMaterias('${u.correo}')"><i class="fas fa-book"></i></button>`;
+                acciones += `<button class="btn-action btn-edit-mat" onclick="abrirModalMaterias(${jsArg(u.correo)})"><i class="fas fa-book"></i></button>`;
             }
             if (!esAdminPrincipal || sesionActual.correo === '/admin32/@cpem32.edu.ar') {
-                acciones += `<button class="btn-action btn-edit-pass" onclick="abrirModalPassword('${u.correo}')"><i class="fas fa-key"></i></button>`;
+                acciones += `<button class="btn-action btn-edit-pass" onclick="abrirModalPassword(${jsArg(u.correo)})"><i class="fas fa-key"></i></button>`;
             }
             if (!esAdminPrincipal) {
-                acciones += `<button class="btn-action btn-delete" onclick="confirmarEliminarUsuario('${u.correo}')"><i class="fas fa-trash"></i></button>`;
+                acciones += `<button class="btn-action btn-delete" onclick="confirmarEliminarUsuario(${jsArg(u.correo)})"><i class="fas fa-trash"></i></button>`;
             }
         } else if (esJefePreceptorTabla) {
             if (!esAdminPrincipal) {
-                acciones += `<button class="btn-action btn-delete" onclick="confirmarEliminarUsuario('${u.correo}')"><i class="fas fa-trash"></i></button>`;
+                acciones += `<button class="btn-action btn-delete" onclick="confirmarEliminarUsuario(${jsArg(u.correo)})"><i class="fas fa-trash"></i></button>`;
             }
         }
-        const turnoTexto = u.turno || '<em>No asignado</em>';
+        const turnoTexto = u.turno ? escHtml(u.turno) : '<em>No asignado</em>';
         tr.innerHTML = `
-            <td>${u.correo}</td>
-            <td><span class="badge badge-${u.rol}">${nombreRolDisplay}</span></td>
+            <td>${escHtml(u.correo)}</td>
+            <td><span class="badge badge-${escHtml(u.rol)}">${escHtml(nombreRolDisplay)}</span></td>
             <td class="materias-cell">${esJefePreceptorRender ? turnoTexto : materiasTexto}</td>
             <td>${badgeActivo} ${toggleHtml}</td>
             <td class="acciones-cell">${acciones}</td>`;
@@ -1355,6 +1540,35 @@ async function toggleUsuarioActivo(correo, activo) {
     } catch (err) {
         alert('Error de conexion');
         cargarListaUsuarios();
+    }
+}
+
+async function toggleEdicionAdminUI() {
+    if (!esAdminPrincipalSesion_()) return;
+    const nuevoEstado = !adminEdicionActiva;
+    if (nuevoEstado && !confirm('¿Activar el modo edición? El administrador principal podrá modificar calificaciones hasta que vuelva a desactivarlo.')) {
+        return;
+    }
+    try {
+        const resp = await fetch(URL_WEB_APP, {
+            method: 'POST', mode: 'cors',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({ action: 'toggleEdicionAdmin', correoAdmin: sesionActual.correo, habilitar: nuevoEstado })
+        });
+        const res = await resp.json();
+        if (!res.success) {
+            mostrarToast(res.error || 'No se pudo cambiar el modo', 'error');
+            return;
+        }
+        adminEdicionActiva = !!res.habilitado;
+        configurarUIporRol();
+        if (mainTabActual === 'calificaciones' && typeof cargarAlumnos === 'function') cargarAlumnos();
+        if (typeof cargarListaUsuarios === 'function' && mainTabActual === 'gestion') cargarListaUsuarios();
+        mostrarToast(adminEdicionActiva
+            ? 'Modo edición activado. Ya puede guardar calificaciones.'
+            : 'Modo solo lectura activado.', 'success');
+    } catch (err) {
+        mostrarToast('Error de conexión al cambiar el modo', 'error');
     }
 }
 
@@ -1466,13 +1680,13 @@ function mostrarModalAgregar() {
     todas.forEach(item => {
         if (item.curso !== ultimoCurso) {
             ultimoCurso = item.curso;
-            html += `<h4>${item.curso}</h4>`;
+            html += `<h4>${escHtml(item.curso)}</h4>`;
         }
-        html += `<label class="check-item"><input type="checkbox" value="${item.curso}: ${item.materia}"> ${item.display}</label>`;
+        html += `<label class="check-item"><input type="checkbox" value="${escHtml(item.curso)}: ${escHtml(item.materia)}"> ${escHtml(item.display)}</label>`;
     });
     container.innerHTML = html;
     document.getElementById('filtro-materias-nuevas').style.display = 'block';
-    document.getElementById('label-materias-nuevas').textContent = 'Materias permitidas (Curso → Materia)';
+    document.getElementById('label-materias-nuevas').textContent = 'Materias permitidas (Curso ? Materia)';
     document.getElementById('modal-agregar').style.display = 'flex';
 }
 
@@ -1492,7 +1706,7 @@ function cambiarTipoNuevoRol() {
         });
         container.innerHTML = html;
     } else {
-        label.textContent = 'Materias permitidas (Curso → Materia)';
+        label.textContent = 'Materias permitidas (Curso ? Materia)';
         filtro.style.display = 'block';
         container.innerHTML = '';
         var todas = obtenerTodasLasMaterias();
@@ -1520,7 +1734,7 @@ function abrirModalMaterias(correo) {
     fetch(url, { method: 'GET', mode: 'cors' })
         .then(r => r.json())
         .then(res => {
-            if (!res.success) { container.innerHTML = '<p style="color:red;">' + (res.error || 'Error al cargar') + '</p>'; return; }
+            if (!res.success) { container.innerHTML = '<p style="color:red;">' + escHtml(res.error || 'Error al cargar') + '</p>'; return; }
             const usuario = (res.usuarios || []).find(u => u.correo === correo);
             if (!usuario) { container.innerHTML = '<p style="color:red;">Usuario no encontrado</p>'; return; }
             editandoRol = usuario.rol;
@@ -1542,11 +1756,11 @@ function abrirModalMaterias(correo) {
               todas.forEach(item => {
                   if (item.curso !== ultimoCurso) {
                       ultimoCurso = item.curso;
-                      html += `<h4>${item.curso}</h4>`;
+                      html += `<h4>${escHtml(item.curso)}</h4>`;
                   }
                   const val = item.curso + ': ' + item.materia;
                   const checked = seleccionadas.indexOf(val) !== -1 ? 'checked' : '';
-                  html += `<label class="check-item"><input type="checkbox" value="${val}" ${checked}> ${item.display}</label>`;
+                  html += `<label class="check-item"><input type="checkbox" value="${escHtml(val)}" ${checked}> ${escHtml(item.display)}</label>`;
               });
               container.innerHTML = html;
             }
@@ -1560,6 +1774,16 @@ function abrirModalPassword(correo) {
     document.getElementById('nueva-password-input').value = '';
     document.getElementById('confirmar-password-input').value = '';
     document.getElementById('modal-password').style.display = 'flex';
+}
+
+/**
+ * Abre el modal de cambio de contraseña para el usuario logueado.
+ * Cualquier rol puede cambiar su propia contraseña.
+ */
+function abrirMiPassword() {
+    if (!sesionActual) return;
+    abrirModalPassword(sesionActual.correo);
+    document.getElementById('cambiar-pass-usuario').textContent = 'Cambiar mi contraseña: ' + sesionActual.correo;
 }
 
 function confirmarAgregarUsuario() {
@@ -1641,7 +1865,7 @@ function confirmarEditarMaterias() {
 function confirmarCambiarPassword() {
     const nueva = document.getElementById('nueva-password-input').value;
     const confirmar = document.getElementById('confirmar-password-input').value;
-    if (!nueva || nueva.length < 4) { alert('La contraseña debe tener al menos 4 caracteres'); return; }
+    if (!nueva || nueva.length < 6) { alert('La contraseña debe tener al menos 6 caracteres'); return; }
     if (nueva !== confirmar) { alert('Las contraseñas no coinciden'); return; }
     const btn = document.querySelector('#modal-password .btn-confirm');
     btn.disabled = true;
@@ -1658,7 +1882,14 @@ function confirmarCambiarPassword() {
     .then(res => {
         btn.disabled = false;
         btn.innerHTML = 'Actualizar';
-        if (res.success) { cerrarModal('modal-password'); mostrarToast('Contraseña actualizada correctamente', 'success'); }
+        if (res.success) {
+            cerrarModal('modal-password');
+            // Si cambió su propia contraseña, el backend entrega un token nuevo.
+            if (res.token && String(editandoCorreo).toLowerCase() === String(sesionActual.correo).toLowerCase()) {
+                guardarSesion(Object.assign({}, sesionActual, { token: res.token }));
+            }
+            mostrarToast('Contraseña actualizada correctamente', 'success');
+        }
         else { alert('Error: ' + res.error); }
     })
     .catch(() => { btn.disabled = false; btn.innerHTML = 'Actualizar'; alert('Error de conexion'); });
@@ -1711,7 +1942,7 @@ function renderizarFechasLimite(fechasGuardadas) {
     container.innerHTML = periodos.map(p => `
         <div style="display:flex;flex-direction:column;gap:4px;padding:10px;background:white;border-radius:6px;border:1px solid #dee2e6;min-width:180px;">
             <label style="font-size:0.85rem;font-weight:bold;color:#555;">${p.label}</label>
-            <input type="date" id="fecha-${p.id}" value="${fechasGuardadas[p.id] || ''}" style="padding:6px;border:1px solid #ced4da;border-radius:4px;">
+            <input type="date" id="fecha-${p.id}" value="${escHtml(fechasGuardadas[p.id] || '')}" style="padding:6px;border:1px solid #ced4da;border-radius:4px;">
         </div>
     `).join('');
 }
@@ -1772,7 +2003,7 @@ function actualizarSelectorCursosFrases() {
     var prefijo = anio + ' ';
     Object.keys(materiasPorCurso).forEach(function(curso) {
         if (curso.indexOf(prefijo) === 0) {
-            sel.innerHTML += '<option value="' + curso + '">' + curso + '</option>';
+            sel.innerHTML += '<option value="' + escHtml(curso) + '">' + escHtml(curso) + '</option>';
         }
     });
     filtrarListaAreas();
@@ -1805,7 +2036,7 @@ function mostrarListaAreas() {
     if (filtradas.length === 0) { dropdown.style.display = 'none'; return; }
     
     dropdown.innerHTML = filtradas.map(a =>
-        `<div style="padding:8px 12px; cursor:pointer; border-bottom:1px solid #eee; font-size:0.85rem;" onmouseover="this.style.background='#f0f0f0'" onmouseout="this.style.background=''" onclick="seleccionarArea('${a.replace(/'/g, "\\'")}')">${a}</div>`
+        `<div style="padding:8px 12px; cursor:pointer; border-bottom:1px solid #eee; font-size:0.85rem;" onmouseover="this.style.background='#f0f0f0'" onmouseout="this.style.background=''" onclick="seleccionarArea(${jsArg(a)})">${escHtml(a)}</div>`
     ).join('');
     dropdown.style.display = 'block';
 }
@@ -2326,11 +2557,11 @@ function cabeceraHTML(alumno, curso, preceptor, periodo) {
       <span class="titulo">CPEM N° 32</span>
       <span class="subtitulo">${labelInforme}</span>
     </div>
-    <div class="cab-nombre">${alumno.nombre}</div>
-    <div class="cab-curso">${curso}</div>
+    <div class="cab-nombre">${escHtml(alumno.nombre)}</div>
+    <div class="cab-curso">${escHtml(curso)}</div>
     <div class="cab-prece">
       <span class="label">Preceptor/a:</span>
-      <span class="valor">${preceptor || '_______________'}</span>
+      <span class="valor">${escHtml(preceptor || '_______________')}</span>
     </div>
   </div>`;
 }
@@ -2357,13 +2588,13 @@ function paginaInforme13(alumno, curso, turno, periodo, preceptor, notas, docent
       const obs3 = n.obs3 || n.sel_3 || '';
       const obsP = n.obs4 || n.observacion || '';
       const nota = (n.nota || '').toString().trim();
-      const cualis = [obs1, obs2, obs3, obsP].filter(o => o).map(o => `* ${o}`).join('<br>');
+      const cualis = [obs1, obs2, obs3, obsP].filter(o => o).map(o => `* ${escHtml(o)}`).join('<br>');
       filas += `<tr>
         <td class="td-area-nombre"></td>
-        <td class="td-mat" style="width:160px;">${mat}</td>
-        <td class="td-docente" style="width:120px;">${doc}</td>
+        <td class="td-mat" style="width:160px;">${escHtml(mat)}</td>
+        <td class="td-docente" style="width:120px;">${escHtml(doc)}</td>
         <td class="td-obs">${cualis || '-'}</td>
-        <td class="td-nota" style="width:48px;">${nota}</td>
+        <td class="td-nota" style="width:48px;">${escHtml(nota)}</td>
       </tr>`;
     });
   } else {
@@ -2387,7 +2618,7 @@ function paginaInforme13(alumno, curso, turno, periodo, preceptor, notas, docent
           const obs2 = n.obs2 || n.sel_2 || '';
           const obs3 = n.obs3 || n.sel_3 || '';
           const obsP = n.obs4 || n.observacion || '';
-      const cualis = [obs1, obs2, obs3, obsP].filter(o => o).map(o => `* ${o}`).join('<br><br>');
+      const cualis = [obs1, obs2, obs3, obsP].filter(o => o).map(o => `* ${escHtml(o)}`).join('<br><br>');
           if (cualis) obsVal = cualis;
           if (n.nota) notaVal = (n.nota || '').toString().trim();
         }
@@ -2409,37 +2640,37 @@ function paginaInforme13(alumno, curso, turno, periodo, preceptor, notas, docent
           const obs2 = n.obs2 || n.sel_2 || '';
           const obs3 = n.obs3 || n.sel_3 || '';
           const obsP = n.obs4 || n.observacion || '';
-          const cualis = [obs1, obs2, obs3, obsP].filter(o => o).map(o => '* ' + o).join('<br><br>');
+          const cualis = [obs1, obs2, obs3, obsP].filter(o => o).map(o => '* ' + escHtml(o)).join('<br><br>');
           const nota = (n.nota || '').toString().trim();
           if (idx === 0) {
             filas += `<tr>
-              <td class="td-area-nombre" rowspan="${grupo.materias.length}">${area}</td>
-              <td class="td-mat" style="width:160px;">${mat}</td>
-              <td class="td-docente" style="width:120px;">${doc}</td>
+              <td class="td-area-nombre" rowspan="${grupo.materias.length}">${escHtml(area)}</td>
+              <td class="td-mat" style="width:160px;">${escHtml(mat)}</td>
+              <td class="td-docente" style="width:120px;">${escHtml(doc)}</td>
               <td class="td-obs">${cualis || '-'}</td>
-              <td class="td-nota" style="width:48px;">${nota}</td>
+              <td class="td-nota" style="width:48px;">${escHtml(nota)}</td>
             </tr>`;
           } else {
             filas += `<tr>
-              <td class="td-mat" style="width:160px;">${mat}</td>
-              <td class="td-docente" style="width:120px;">${doc}</td>
+              <td class="td-mat" style="width:160px;">${escHtml(mat)}</td>
+              <td class="td-docente" style="width:120px;">${escHtml(doc)}</td>
               <td class="td-obs">${cualis || '-'}</td>
-              <td class="td-nota" style="width:48px;">${nota}</td>
+              <td class="td-nota" style="width:48px;">${escHtml(nota)}</td>
             </tr>`;
           }
         } else {
           if (idx === 0) {
             filas += `<tr>
-              <td class="td-area-nombre" rowspan="${grupo.materias.length}">${area}</td>
-              <td class="td-mat" style="width:160px;">${mat}</td>
-              <td class="td-docente" style="width:120px;">${doc}</td>
+              <td class="td-area-nombre" rowspan="${grupo.materias.length}">${escHtml(area)}</td>
+              <td class="td-mat" style="width:160px;">${escHtml(mat)}</td>
+              <td class="td-docente" style="width:120px;">${escHtml(doc)}</td>
               <td class="td-obs" rowspan="${grupo.materias.length}">${obsVal || '-'}</td>
-              <td class="td-nota" style="width:48px;" rowspan="${grupo.materias.length}">${notaVal}</td>
+              <td class="td-nota" style="width:48px;" rowspan="${grupo.materias.length}">${escHtml(notaVal)}</td>
             </tr>`;
           } else {
             filas += `<tr>
-              <td class="td-mat" style="width:160px;">${mat}</td>
-              <td class="td-docente" style="width:120px;">${doc}</td>
+              <td class="td-mat" style="width:160px;">${escHtml(mat)}</td>
+              <td class="td-docente" style="width:120px;">${escHtml(doc)}</td>
             </tr>`;
           }
         }
@@ -2500,7 +2731,7 @@ async function cargarListaAlumnosGestion() {
         // populate filter with only assigned courses
         selCurso.innerHTML = '<option value="">Todos</option>';
         cursosPermitidos.forEach(function(c) {
-            selCurso.innerHTML += '<option value="' + c + '">' + c + '</option>';
+            selCurso.innerHTML += '<option value="' + escHtml(c) + '">' + escHtml(c) + '</option>';
         });
         if (cursosPermitidos.length === 1) {
             selCurso.value = cursosPermitidos[0];
@@ -2512,7 +2743,7 @@ async function cargarListaAlumnosGestion() {
         if (turnosList.length > 0) {
             selTurno.innerHTML = '<option value="">Todos</option>';
             turnosList.forEach(function(t) {
-                selTurno.innerHTML += '<option value="' + t + '">' + t + '</option>';
+                selTurno.innerHTML += '<option value="' + escHtml(t) + '">' + escHtml(t) + '</option>';
             });
             if (turnosList.length === 1) {
                 selTurno.value = turnosList[0];
@@ -2647,45 +2878,56 @@ function renderizarTablaAlumnos() {
         return;
     }
 
-    tbody.innerHTML = alumnos.map((a, i) => `
+    tbody.innerHTML = alumnos.map((a) => {
+        const dniTxt = escHtml(a.dni);
+        const nombreTxt = escHtml(a.nombre);
+        const cursoTxt = escHtml(a.curso);
+        const turnoTxt = escHtml(a.turno);
+        const materiaTxt = escHtml(a.materia || '');
+        const ecapTxt = escHtml(a.ecap || '');
+        const turnoArg = jsArg(a.turno);
+        const cursoArg = jsArg(a.curso);
+        const dniArg = jsArg(a.dni);
+
+        return `
         <tr style="${a.esRecursante ? 'background:#f0faff;' : ''}">
-            <td style="text-align:center;font-weight:bold;">${a.dni}</td>
+            <td style="text-align:center;font-weight:bold;">${dniTxt}</td>
             <td style="text-align:left;">
-                ${a.nombre}
+                ${nombreTxt}
                 ${a.esRecursante ? '<span style="margin-left:6px;background:#17a2b8;color:white;border-radius:4px;padding:1px 6px;font-size:0.7rem;">Recursante</span>' : ''}
             </td>
-            <td>${a.curso}</td>
-            <td>${a.turno}</td>
-            <td style="font-size:0.82rem;color:#555;">${a.esRecursante ? a.materia : '-'}</td>
+            <td>${cursoTxt}</td>
+            <td>${turnoTxt}</td>
+            <td style="font-size:0.82rem;color:#555;">${a.esRecursante ? materiaTxt : '-'}</td>
             <td>
                 ${a.esRecursante
-                    ? `<button class="btn-action" onclick="mostrarModalEditarRecursante('${a.turno}', '${a.curso}', '${a.dni}')" style="background:#ffc107;color:#333;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;margin-right:4px;">
+                    ? `<button class="btn-action" onclick="mostrarModalEditarRecursante(${turnoArg}, ${cursoArg}, ${dniArg})" style="background:#ffc107;color:#333;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;margin-right:4px;">
                            <i class="fas fa-edit"></i> Editar
                        </button>
-                       <button class="btn-action" onclick="eliminarRecursante('${a.turno}', '${a.curso}', '${a.dni}')" style="background:#dc3545;color:white;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;">
+                       <button class="btn-action" onclick="eliminarRecursante(${turnoArg}, ${cursoArg}, ${dniArg})" style="background:#dc3545;color:white;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;">
                            <i class="fas fa-trash-alt"></i> Eliminar
                        </button>`
-                    : `<button class="btn-action" onclick="mostrarModalEditarAlumno('${a.turno}', '${a.curso}', '${a.dni}')" style="background:#ffc107;color:#333;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;margin-right:4px;">
+                    : `<button class="btn-action" onclick="mostrarModalEditarAlumno(${turnoArg}, ${cursoArg}, ${dniArg})" style="background:#ffc107;color:#333;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;margin-right:4px;">
                            <i class="fas fa-edit"></i> Editar
                        </button>
-                       <button class="btn-action" onclick="eliminarAlumno('${a.turno}', '${a.curso}', '${a.dni}')" style="background:#dc3545;color:white;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;">
+                       <button class="btn-action" onclick="eliminarAlumno(${turnoArg}, ${cursoArg}, ${dniArg})" style="background:#dc3545;color:white;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;">
                            <i class="fas fa-trash-alt"></i> Eliminar
                        </button>`
                 }
             </td>
             <td>
                 <div style="display:flex;align-items:center;gap:4px;">
-                    <textarea class="ecap-input" data-dni="${a.dni}" data-curso="${a.curso}" data-turno="${a.turno}"
+                    <textarea class="ecap-input" data-dni="${dniTxt}" data-curso="${cursoTxt}" data-turno="${turnoTxt}"
                               rows="1"
                               style="flex:1;padding:3px 6px;border:1px solid #ccc;border-radius:4px;font-size:0.8rem;resize:none;overflow:hidden;line-height:1.3;"
-                              placeholder="Escribir mensaje ECAP...">${(a.ecap || '').replace(/"/g, '&quot;')}</textarea>
+                              placeholder="Escribir mensaje ECAP...">${ecapTxt}</textarea>
                     <button type="button" class="ecap-toggle" onclick="toggleEcap(this)" style="background:none;border:none;cursor:pointer;padding:0 2px;font-size:0.7rem;color:#888;line-height:1;">&#9660;</button>
                     <span class="ecap-spinner"></span>
                     <span class="ecap-check" style="font-size:1.1rem;color:#28a745;display:${a.ecap ? 'inline' : 'none'};">&#10003;</span>
                 </div>
             </td>
-        </tr>
-    `).join('');
+        </tr>`;
+    }).join('');
     
     // Auto-guardar ECAP al escribir con debounce
     document.querySelectorAll('.ecap-input').forEach(function(inp) {
@@ -2735,14 +2977,14 @@ function mostrarModalAgregarAlumno() {
         // populate curso dropdown with only assigned courses
         selectCurso.innerHTML = '<option value="">Seleccione Curso</option>';
         cursosPermitidos.forEach(function(c) {
-            selectCurso.innerHTML += '<option value="' + c + '">' + c + '</option>';
+            selectCurso.innerHTML += '<option value="' + escHtml(c) + '">' + escHtml(c) + '</option>';
         });
         selectCurso.disabled = cursosPermitidos.length === 1;
         // populate turno dropdown
         if (turnosList.length > 0) {
             selectTurno.innerHTML = '<option value="">Seleccione Turno</option>';
             turnosList.forEach(function(t) {
-                selectTurno.innerHTML += '<option value="' + t + '">' + t + '</option>';
+                selectTurno.innerHTML += '<option value="' + escHtml(t) + '">' + escHtml(t) + '</option>';
             });
             selectTurno.disabled = turnosList.length === 1;
         } else {
@@ -2817,14 +3059,14 @@ function mostrarModalCargaMasiva() {
 
         selectCurso.innerHTML = '<option value="">Seleccione Curso</option>';
         cursosPermitidos.forEach(function(c) {
-            selectCurso.innerHTML += '<option value="' + c + '">' + c + '</option>';
+            selectCurso.innerHTML += '<option value="' + escHtml(c) + '">' + escHtml(c) + '</option>';
         });
         selectCurso.disabled = cursosPermitidos.length === 1;
 
         if (turnosList.length > 0) {
             selectTurno.innerHTML = '<option value="">Seleccione Turno</option>';
             turnosList.forEach(function(t) {
-                selectTurno.innerHTML += '<option value="' + t + '">' + t + '</option>';
+                selectTurno.innerHTML += '<option value="' + escHtml(t) + '">' + escHtml(t) + '</option>';
             });
             selectTurno.disabled = turnosList.length === 1;
         } else {
@@ -2877,14 +3119,14 @@ function mostrarModalEditarAlumno(turno, curso, dni) {
         var turnosList = turnoAsignado ? turnoAsignado.split(',').map(function(t) { return t.trim(); }).filter(Boolean) : [];
         selectCurso.innerHTML = '<option value="">Seleccione Curso</option>';
         cursosPermitidos.forEach(function(c) {
-            selectCurso.innerHTML += '<option value="' + c + '">' + c + '</option>';
+            selectCurso.innerHTML += '<option value="' + escHtml(c) + '">' + escHtml(c) + '</option>';
         });
         selectCurso.value = alumno.curso || curso;
         selectCurso.disabled = cursosPermitidos.length === 1;
         if (turnosList.length > 0) {
             selectTurno.innerHTML = '<option value="">Seleccione Turno</option>';
             turnosList.forEach(function(t) {
-                selectTurno.innerHTML += '<option value="' + t + '">' + t + '</option>';
+                selectTurno.innerHTML += '<option value="' + escHtml(t) + '">' + escHtml(t) + '</option>';
             });
             selectTurno.value = alumno.turno || turno;
             selectTurno.disabled = turnosList.length === 1;
@@ -3124,10 +3366,10 @@ function actualizarMateriasRecursante(dniEdit = '') {
         <input type="text" id="filtro-materias-recursante" placeholder="Buscar materia..." style="width:100%;padding:6px;border:1px solid #ccc;border-radius:4px;margin-bottom:6px;box-sizing:border-box;" oninput="filtrarMateriasRecursante(this.value)">
         <div id="recursante-materias-lista" style="max-height:150px;overflow-y:auto;">
             ${materias.map(m => `
-                <label class="recursante-mat-item" data-mat="${m}" style="display:flex;align-items:center;gap:8px;padding:4px 6px;cursor:pointer;border-radius:4px;transition:background 0.15s;"
+                <label class="recursante-mat-item" data-mat="${escHtml(m)}" style="display:flex;align-items:center;gap:8px;padding:4px 6px;cursor:pointer;border-radius:4px;transition:background 0.15s;"
                        onmouseover="this.style.background='#eef'" onmouseout="this.style.background=''">
-                    <input type="checkbox" value="${m}" ${materiasEdit.has(m) ? 'checked' : ''}>
-                    <span>${m}</span>
+                    <input type="checkbox" value="${escHtml(m)}" ${materiasEdit.has(m) ? 'checked' : ''}>
+                    <span>${escHtml(m)}</span>
                 </label>
             `).join('')}
         </div>
@@ -3328,15 +3570,15 @@ function renderizarPreceptores() {
     tbody.innerHTML = preceptores.map((p, i) => `
         <tr>
             <td>${i + 1}</td>
-            <td style="text-align:left;">${p.correo}</td>
-            <td>${etiquetaRol[p.rol] || p.rol || 'Preceptor'}</td>
-            <td>${p.turno || '-'}</td>
-            <td>${p.curso || '-'}</td>
+            <td style="text-align:left;">${escHtml(p.correo)}</td>
+            <td>${escHtml(etiquetaRol[p.rol] || p.rol || 'Preceptor')}</td>
+            <td>${escHtml(p.turno || '-')}</td>
+            <td>${escHtml(p.curso || '-')}</td>
             <td>
-                <button class="btn-action" onclick="mostrarModalEditarPreceptor('${p.correo}')" style="background:#ffc107;color:#333;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;margin-right:4px;" title="Editar preceptor">
+                <button class="btn-action" onclick="mostrarModalEditarPreceptor(${jsArg(p.correo)})" style="background:#ffc107;color:#333;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;margin-right:4px;" title="Editar preceptor">
                     <i class="fas fa-edit"></i>
                 </button>
-                <button class="btn-action btn-delete" onclick="eliminarPreceptor('${p.correo}')" title="Eliminar preceptor">
+                <button class="btn-action btn-delete" onclick="eliminarPreceptor(${jsArg(p.correo)})" title="Eliminar preceptor">
                     <i class="fas fa-trash"></i>
                 </button>
             </td>
@@ -3711,7 +3953,7 @@ async function generarPDFComprobante() {
     <html lang="es">
     <head>
         <meta charset="UTF-8">
-        <title>Comprobante - ${materia} - ${curso}</title>
+        <title>Comprobante - ${escHtml(materia)} - ${escHtml(curso)}</title>
         <style>
             @page { size: A4 landscape; margin: 8mm; }
             * { box-sizing: border-box; }
@@ -3754,13 +3996,13 @@ async function generarPDFComprobante() {
         
         <div class="info">
             <div class="info-box">
-                <strong>Turno:</strong> ${turno}<br>
-                <strong>Curso:</strong> ${curso}<br>
-                <strong>Materia:</strong> ${materia}
+                <strong>Turno:</strong> ${escHtml(turno)}<br>
+                <strong>Curso:</strong> ${escHtml(curso)}<br>
+                <strong>Materia:</strong> ${escHtml(materia)}
             </div>
             <div class="info-box">
-                <strong>Periodo:</strong> ${nombrePeriodoMostrar}<br>
-                <strong>Docente:</strong> ${sesionActual ? sesionActual.correo : ''}<br>
+                <strong>Periodo:</strong> ${escHtml(nombrePeriodoMostrar)}<br>
+                <strong>Docente:</strong> ${escHtml(sesionActual ? sesionActual.correo : '')}<br>
                 <strong>Fecha:</strong> ${fechaStr} ${horaStr}
             </div>
         </div>
@@ -3798,11 +4040,11 @@ async function generarPDFComprobante() {
         const nota = d.nota || '-';
         const obs = (anoCurso >= 5 || esBimestre)
             ? (d.observacion || d.sel_1 || '-')
-            : [d.sel_1, d.sel_2, d.sel_3, d.observacion].filter(o => o).map(o => `* ${o}`).join('<br>') || '-';
+            : [d.sel_1, d.sel_2, d.sel_3, d.observacion].filter(o => o).map(o => `* ${escHtml(o)}`).join('<br>') || '-';
         
         html += `<tr>
             <td class="col-n">${index + 1}</td>
-            <td class="col-nombre">${alumno.nombre}</td>
+            <td class="col-nombre">${escHtml(alumno.nombre)}</td>
         `;
         
         if (anoCurso >= 5 || esBimestre) {
@@ -3817,11 +4059,11 @@ async function generarPDFComprobante() {
             const fmt = (val) => {
                 const v = (val || '-').toString().trim();
                 const cls = badgeClass(v);
-                return cls ? `<span class="badge ${cls}">${v}</span>` : v;
+                return cls ? `<span class="badge ${cls}">${escHtml(v)}</span>` : escHtml(v);
             };
             
             html += `
-                <td class="col-nota">${nota}</td>
+                <td class="col-nota">${escHtml(nota)}</td>
                 <td class="col-obs">${obs}</td>
                 <td class="col-crit">${fmt(d['Interpreta'])}</td>
                 <td class="col-crit">${fmt(d['Relaciona'])}</td>
@@ -3833,7 +4075,7 @@ async function generarPDFComprobante() {
             `;
         } else {
             html += `
-                <td class="col-nota">${nota}</td>
+                <td class="col-nota">${escHtml(nota)}</td>
                 <td class="col-obs">${obs}</td>
             `;
         }
@@ -4118,7 +4360,7 @@ function generarHTMLLibroCurso(curso, usuarios, periodo = '1_Bimestre', anio = '
             <h1>CPEM N° 32</h1>
             <h2>Informe ${nombrePeriodo} - ${anio}</h2>
             <div class="datos-alumno">
-                <span>Alumno/a: <u>${alumno.nombre}</u></span>
+                <span>Alumno/a: <u>${escHtml(alumno.nombre)}</u></span>
                 <span>Curso: <u>${curso}</u></span>
                 <span>Preceptor/a: ____________________</span>
             </div>
@@ -4152,16 +4394,16 @@ function generarHTMLLibroCurso(curso, usuarios, periodo = '1_Bimestre', anio = '
 
                 html += `
                 <tr>
-                    <td class="area-cell">${area}<br><span style="font-weight:normal;font-size:6.5pt;color:#666;">${docente}</span></td>
-                    <td>${d.interpreta || '-'}</td>
-                    <td>${d.relaciona || '-'}</td>
-                    <td>${d.aplica || '-'}</td>
-                    <td>${d.participacion || '-'}</td>
-                    <td>${d.autonomia || '-'}</td>
-                    <td>${d.realizacion_tp || '-'}</td>
-                    <td>${d.cumplimiento_aec || '-'}</td>
-                    <td class="nota-final">${d.nota || ''}</td>
-                    <td class="obs-cell">${d.observacion || ''}</td>
+                    <td class="area-cell">${escHtml(area)}<br><span style="font-weight:normal;font-size:6.5pt;color:#666;">${escHtml(docente)}</span></td>
+                    <td>${escHtml(d.interpreta || '-')}</td>
+                    <td>${escHtml(d.relaciona || '-')}</td>
+                    <td>${escHtml(d.aplica || '-')}</td>
+                    <td>${escHtml(d.participacion || '-')}</td>
+                    <td>${escHtml(d.autonomia || '-')}</td>
+                    <td>${escHtml(d.realizacion_tp || '-')}</td>
+                    <td>${escHtml(d.cumplimiento_aec || '-')}</td>
+                    <td class="nota-final">${escHtml(d.nota || '')}</td>
+                    <td class="obs-cell">${escHtml(d.observacion || '')}</td>
                 </tr>`;
             });
         } else {
@@ -4171,17 +4413,17 @@ function generarHTMLLibroCurso(curso, usuarios, periodo = '1_Bimestre', anio = '
 
                 html += `
                 <tr>
-                    <td class="materia-cell">${materia}</td>
-                    <td class="docente-cell">${docente}</td>
-                    <td>${d.interpreta || '-'}</td>
-                    <td>${d.relaciona || '-'}</td>
-                    <td>${d.aplica || '-'}</td>
-                    <td>${d.participacion || '-'}</td>
-                    <td>${d.autonomia || '-'}</td>
-                    <td>${d.realizacion_tp || '-'}</td>
-                    <td>${d.cumplimiento_aec || '-'}</td>
-                    <td class="nota-final">${d.nota || ''}</td>
-                    <td class="obs-cell">${d.observacion || ''}</td>
+                    <td class="materia-cell">${escHtml(materia)}</td>
+                    <td class="docente-cell">${escHtml(docente)}</td>
+                    <td>${escHtml(d.interpreta || '-')}</td>
+                    <td>${escHtml(d.relaciona || '-')}</td>
+                    <td>${escHtml(d.aplica || '-')}</td>
+                    <td>${escHtml(d.participacion || '-')}</td>
+                    <td>${escHtml(d.autonomia || '-')}</td>
+                    <td>${escHtml(d.realizacion_tp || '-')}</td>
+                    <td>${escHtml(d.cumplimiento_aec || '-')}</td>
+                    <td class="nota-final">${escHtml(d.nota || '')}</td>
+                    <td class="obs-cell">${escHtml(d.observacion || '')}</td>
                 </tr>`;
             });
         }
@@ -4336,7 +4578,7 @@ async function descargarLibroTodosCursos() {
 
     for (let ci = 0; ci < cursos.length; ci++) {
         const curso = cursos[ci];
-        if (spinner) spinner.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Procesando ${ci+1}/${total}: ${curso}...`;
+        if (spinner) spinner.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Procesando ${ci+1}/${total}: ${escHtml(curso)}...`;
 
         let todosAlumnos = [];
         let todasNotas = {};
